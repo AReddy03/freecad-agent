@@ -48,6 +48,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--port", type=int, default=65432, help="FreeCAD port (default: 65432)")
     p.add_argument("--trend", type=int, metavar="N", help="Show trend from last N runs and exit")
     p.add_argument("--no-reliability", action="store_true", help="Run each test once (skip reliability runs)")
+    p.add_argument(
+        "--no-vision", action="store_true",
+        help="Ablation arm: run without feeding renders back to the model "
+             "(the agent always does in normal use)",
+    )
     p.add_argument("--output", help="Save result JSON to this path (default: tests/results/<timestamp>.json)")
     return p.parse_args()
 
@@ -80,10 +85,12 @@ def main() -> int:
         print("No scenarios matched the given filters.")
         return 1
 
+    send_renders = not args.no_vision and config.supports_vision
     run_id = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     print(f"\nFreeCAD Agent Performance Suite")
     print(f"Run ID  : {run_id}")
     print(f"Model   : {config.provider}/{config.model}")
+    print(f"Vision  : {'on' if send_renders else 'off'}")
     print(f"FreeCAD : {config.freecad_host}:{config.freecad_port}")
     print(f"Tests   : {len(scenarios)}")
     print()
@@ -96,9 +103,9 @@ def main() -> int:
         print(f"[{i}/{len(scenarios)}] {case.id} — {case.name}{tag_str}")
 
         if args.no_reliability:
-            runs = [run_test(case, config)]
+            runs = [run_test(case, config, send_renders)]
         else:
-            runs = run_test_with_reliability(case, config)
+            runs = run_test_with_reliability(case, config, send_renders)
 
         record = build_test_record(case, runs)
         test_records.append(record)

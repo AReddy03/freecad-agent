@@ -23,10 +23,22 @@ import agent.tools as tools_module
 from agent.audit import AuditEventType, AuditStore
 from agent.config import UserConfig
 from agent.memory import MemoryStore, MemoryType
-from agent.prompts import SYSTEM_PROMPT
+from agent.prompts import SYSTEM_PROMPT, VISION_RULE
 from agent.skills import Skill
 
-SCREENSHOT_B64 = base64.b64encode(b"\x89PNG" + b"x" * 5000).decode()
+def _screenshot_b64() -> str:
+    """A real PNG: agent/vision.py re-encodes the render, so a fake one would
+    silently exercise the fallback path instead of the normal one."""
+    import io
+
+    from PIL import Image
+
+    buffer = io.BytesIO()
+    Image.new("RGB", (640, 480), (90, 110, 130)).save(buffer, format="PNG")
+    return base64.b64encode(buffer.getvalue()).decode()
+
+
+SCREENSHOT_B64 = _screenshot_b64()
 _call_ids = itertools.count()
 
 
@@ -103,12 +115,23 @@ def ai_tool(name: str, **args) -> AIMessage:
     return AIMessage(content="", tool_calls=[{"name": name, "args": args, "id": f"call_{next(_call_ids)}"}])
 
 
-def make_graph(monkeypatch, replies, provider="openai", **kwargs):
+def make_graph(monkeypatch, replies, provider="openai", model="test", **kwargs):
     llm = ScriptedLLM(messages=iter(replies))
     monkeypatch.setattr(graph_module, "get_llm", lambda config: llm)
-    config = UserConfig(provider=provider, model="test", api_key="test")
+    config = UserConfig(provider=provider, model=model, api_key="test")
     graph = graph_module.build_graph(config, checkpointer=InMemorySaver(), **kwargs)
     return graph, llm
+
+
+def image_blocks(messages) -> list[dict]:
+    """Every image content block across a list of messages."""
+    return [
+        block
+        for m in messages
+        if isinstance(getattr(m, "content", None), list)
+        for block in m.content
+        if isinstance(block, dict) and block.get("type") in ("image", "image_url")
+    ]
 
 
 def thread(name: str = "t") -> dict:
@@ -128,17 +151,158 @@ def assert_tool_calls_answered(messages) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Screenshots
+# Screenshots and visual feedback
 # ---------------------------------------------------------------------------
 
-def test_screenshot_reaches_state_but_not_the_llm(monkeypatch, freecad):
-    graph, llm = make_graph(monkeypatch, [ai_tool("get_screenshot"), AIMessage("done")])
+def test_the_render_is_shown_to_the_model_and_the_raw_png_is_not(monkeypatch, freecad):
+    """The default: the render reaches the model as an image, once."""
+    graph, llm = make_graph(
+        monkeypatch,
+        [ai_tool("get_screenshot"), ai_tool("list_objects"), AIMessage("done")],
+    )
     state = ask(graph, "show me", thread())
 
-    assert state["last_screenshot"] == SCREENSHOT_B64
+    # The step straight after the screenshot gets the render, last in the request.
+    review = llm.prompts[1][-1]
+    assert isinstance(review, HumanMessage)
+    assert len(image_blocks([review])) == 1
+    assert "inspect it" in review.content[0]["text"].lower()
+
+    # The PNG itself never becomes message content: it is re-encoded for the
+    # request and stays an artifact everywhere else.
     tool_msg = next(m for m in state["messages"] if isinstance(m, ToolMessage))
     assert SCREENSHOT_B64 not in str(tool_msg.content)
     assert all(SCREENSHOT_B64 not in str(m.content) for m in llm.prompts[1])
+
+    # The next step does not get it: the injection is per-request, not persisted.
+    assert not image_blocks(llm.prompts[2])
+    assert not image_blocks(state["messages"])
+    assert state["render_reviews"] == 1
+
+
+def test_the_ui_still_gets_the_untouched_png(monkeypatch, freecad):
+    graph, _ = make_graph(monkeypatch, [ai_tool("get_screenshot"), AIMessage("done")])
+    state = ask(graph, "show me", thread())
+    assert state["last_screenshot"] == SCREENSHOT_B64
+
+
+def test_send_renders_false_restores_the_blind_agent(monkeypatch, freecad):
+    """The ablation arm the performance harness measures against."""
+    graph, llm = make_graph(
+        monkeypatch, [ai_tool("get_screenshot"), AIMessage("done")], send_renders=False
+    )
+    state = ask(graph, "show me", thread())
+
+    assert not image_blocks(llm.prompts[1])
+    assert state["last_screenshot"] == SCREENSHOT_B64   # the UI is unaffected
+    assert state.get("render_reviews", 0) == 0
+
+
+def test_a_text_only_model_opts_itself_out(monkeypatch, freecad):
+    graph, llm = make_graph(
+        monkeypatch,
+        [ai_tool("get_screenshot"), AIMessage("done")],
+        provider="ollama", model="llama3.2",
+    )
+    state = ask(graph, "show me", thread())
+
+    assert not image_blocks(llm.prompts[1])
+    assert state["last_screenshot"] == SCREENSHOT_B64   # the UI still gets it
+
+
+def test_a_vision_capable_ollama_model_opts_itself_in(monkeypatch, freecad):
+    graph, llm = make_graph(
+        monkeypatch,
+        [ai_tool("get_screenshot"), AIMessage("done")],
+        provider="ollama", model="llama3.2-vision",
+    )
+    ask(graph, "show me", thread())
+    assert len(image_blocks(llm.prompts[1])) == 1
+
+
+def test_a_failed_render_is_never_shown(monkeypatch, freecad):
+    def boom(self, direction="iso"):
+        raise RuntimeError("no 3D view")
+
+    monkeypatch.setattr(FakeFreeCAD, "get_screenshot_base64", boom)
+    graph, llm = make_graph(monkeypatch, [ai_tool("get_screenshot"), AIMessage("sorry")])
+    state = ask(graph, "show me", thread())
+
+    assert state.get("last_screenshot") is None
+    assert not image_blocks(llm.prompts[1])
+    assert state.get("render_reviews", 0) == 0
+
+
+def test_a_stale_render_is_not_resent_on_a_later_turn(monkeypatch, freecad):
+    graph, llm = make_graph(
+        monkeypatch,
+        [
+            ai_tool("get_screenshot"), AIMessage("done"),
+            ai_tool("list_objects"), AIMessage("still done"),
+        ],
+    )
+    cfg = thread()
+    ask(graph, "show me", cfg)
+    state = ask(graph, "what is in the document?", cfg)
+
+    assert state["last_screenshot"] == SCREENSHOT_B64   # still there for the UI
+    assert len(image_blocks(llm.prompts[1])) == 1       # turn 1, after the screenshot
+    assert not image_blocks(llm.prompts[3])             # turn 2, no new render
+    assert state["render_reviews"] == 1
+
+
+def test_a_declined_batch_does_not_re_show_the_previous_render(monkeypatch, freecad):
+    """
+    A cancelled confirmation still answers every tool call, get_screenshot
+    included. That answer carries no artifact, so nothing may be injected —
+    otherwise the model is shown the pre-clear viewport as if it were current.
+    """
+    risky = AIMessage(content="", tool_calls=[
+        {"name": "clear_document", "args": {}, "id": "call_clear"},
+        {"name": "get_screenshot", "args": {}, "id": "call_shot"},
+    ])
+    graph, llm = make_graph(
+        monkeypatch,
+        [
+            ai_tool("get_screenshot"), AIMessage("here it is"),   # turn 1
+            risky, AIMessage("left it alone"),                    # turn 2
+        ],
+    )
+    cfg = thread()
+    ask(graph, "show me", cfg)                       # turn 1 captures a render
+    graph.invoke({"messages": [HumanMessage("wipe it")]}, cfg)    # pauses on confirm
+    state = graph.invoke(Command(resume="no"), cfg)
+
+    assert freecad.cleared == 0
+    assert state["last_screenshot"] == SCREENSHOT_B64    # still in state for the UI
+    assert len(image_blocks(llm.prompts[1])) == 1        # turn 1 saw its own render
+    assert not image_blocks(llm.prompts[-1])             # the declined batch showed none
+    assert state["render_reviews"] == 1
+    assert_tool_calls_answered(state["messages"])
+
+
+def test_the_vision_rule_is_in_the_prompt_unless_the_model_is_blind(monkeypatch, freecad):
+    seeing, llm_seeing = make_graph(monkeypatch, [AIMessage("hi")])
+    ask(seeing, "hello", thread())
+    assert "## Visual verification" in llm_seeing.prompts[0][0].content
+
+    blind, llm_blind = make_graph(
+        monkeypatch, [AIMessage("hi")], provider="ollama", model="llama3.2"
+    )
+    ask(blind, "hello", thread())
+    assert "## Visual verification" not in llm_blind.prompts[0][0].content
+
+
+def test_screenshot_tool_description_tracks_whether_renders_are_sent():
+    from agent.tools import VISION_SCREENSHOT_DESCRIPTION, make_freecad_tools
+
+    def description(**kwargs) -> str:
+        config = UserConfig(provider="openai", model="gpt-4o", api_key="k")
+        tools = {t.name: t for t in make_freecad_tools(config, **kwargs)}
+        return tools["get_screenshot"].description
+
+    assert description() == VISION_SCREENSHOT_DESCRIPTION    # the default
+    assert "not to you" in description(send_renders=False)
 
 
 # ---------------------------------------------------------------------------
@@ -373,7 +537,9 @@ def test_anthropic_system_prompt_has_cache_breakpoint(monkeypatch, freecad):
     ask(graph, "hello", thread())
 
     static, dynamic = llm.prompts[0][0].content
-    assert static == {"type": "text", "text": SYSTEM_PROMPT, "cache_control": {"type": "ephemeral"}}
+    assert static["cache_control"] == {"type": "ephemeral"}
+    # The vision rule is static per graph, so it belongs inside the cached block.
+    assert static["text"] == f"{SYSTEM_PROMPT}\n\n{VISION_RULE}"
     assert "Current document state" in dynamic["text"]
 
 

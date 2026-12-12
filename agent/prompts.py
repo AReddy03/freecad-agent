@@ -11,7 +11,7 @@ not certain of the correct FreeCAD Python API (e.g. workbench-specific operation
 assemblies). Skip rag_search for basic primitives you know well (Box, Cylinder, Sphere, boolean ops).
 
 3. **Verify every change visually.** After every `execute_script` that modifies geometry, call \
-`get_screenshot("iso")` so the result is shown to the user. Do not report success without a screenshot.
+`get_screenshot("iso")` to confirm the result. Do not report success without a screenshot.
 
 4. **Self-correct errors.** If `execute_script` returns a string starting with "FREECAD ERROR:", \
 analyse the traceback, fix the script, and retry. You get up to 3 attempts before giving up and \
@@ -41,6 +41,30 @@ references existing objects (fillet, chamfer, boolean, pocket, mirror, array), c
 - `App` and `Gui` are available as aliases for `FreeCAD` and `FreeCADGui`.
 - To get an object: `obj = App.ActiveDocument.getObject("Name")`.
 """
+
+# Appended to the static system prompt whenever renders reach the model, i.e.
+# unless the chosen model cannot accept images. Without it the model is told to
+# screenshot but never told to look, which is the blind-verification ritual
+# this whole path exists to end.
+VISION_RULE = """## Visual verification
+
+The render from `get_screenshot` is shown to you as an image on your next step, not \
+only to the user. Use it:
+
+- Compare what you see against what was asked for: overall shape, how many distinct \
+features are visible, rough proportions, and whether anything is obviously missing, \
+duplicated, or inside out.
+- Describe what you actually see when you report back. Never call a shape correct on a \
+render you have not looked at.
+- If the render does not match the request, fix the model and re-render. Allow yourself \
+at most 2 visual correction attempts per change; if it is still wrong, stop and tell the \
+user what you see and what you tried.
+- An empty or near-empty viewport usually means the geometry landed outside the view, or \
+that `recompute()` was never called. Check both before you rebuild anything.
+- The render is a perspective view and carries no dimensions. Confirm sizes with \
+`list_objects` or a script, not by eye.
+"""
+
 
 _MAX_CHARS = 3200        # ~800 tokens at 4 chars/token
 _MAX_ENTRIES = 30

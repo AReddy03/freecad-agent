@@ -21,6 +21,10 @@ langchain-huggingface>=0.1.0
 # HTTP (Ollama discovery)
 requests>=2.31.0
 
+# Render downscaling before images are sent to the model (agent/vision.py).
+# Streamlit pulls it in transitively; declared here because agent/ imports it.
+pillow>=10.0.0
+
 # UI
 streamlit>=1.40.0
 
