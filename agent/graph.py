@@ -35,6 +35,7 @@ from agent.history import steps_since_last_human, trim_history
 from agent.llm import get_llm
 from agent.prompts import (
     SYSTEM_PROMPT,
+    VISION_RULE,
     format_feature_tree_context,
     format_matched_skills_context,
     format_memory_context,
@@ -44,6 +45,7 @@ from agent.prompts import (
 from agent.safety import confirmation_message, is_destructive
 from agent.state import AgentState, make_feature_entry
 from agent.tools import get_client, make_freecad_tools
+from agent.vision import render_review_message
 
 logger = logging.getLogger(__name__)
 
@@ -113,6 +115,27 @@ def _current_tool_batch(messages: list[BaseMessage]) -> list[BaseMessage]:
         if isinstance(messages[i], AIMessage):
             return messages[i + 1:]
     return []
+
+
+def _render_awaiting_review(history: list[BaseMessage]) -> str | None:
+    """
+    The base64 render captured by the newest tool batch, or None.
+
+    Read off the ToolMessage artifact rather than from state["last_screenshot"],
+    which also holds renders from earlier turns. A batch the user declined, or
+    one skipped at the step limit, still answers its get_screenshot call with a
+    plain ToolMessage — so trusting state there would show the model a stale
+    frame labelled as the current viewport. Only a real capture has an artifact.
+
+    Scans the trailing run of ToolMessages because get_screenshot usually shares
+    a batch with execute_script, in whatever order the model asked for them.
+    """
+    for msg in reversed(history):
+        if not isinstance(msg, ToolMessage):
+            return None       # reached the AIMessage that issued the batch
+        if msg.name == "get_screenshot" and getattr(msg, "artifact", None):
+            return msg.artifact
+    return None
 
 
 def _skipped_tool_results(tool_calls: list[dict], reason: str) -> list[ToolMessage]:
@@ -248,6 +271,7 @@ def build_graph(
     skills_registry=None,
     audit_store=None,
     checkpointer=None,
+    send_renders=True,
 ):
     """
     Build and compile the agent graph for the given user config.
@@ -260,8 +284,17 @@ def build_graph(
         skills_registry:    optional SkillsRegistry for CAD best-practice skills
         audit_store:        optional AuditStore for a durable, hash-chained action log
         checkpointer:       defaults to the shared SQLite checkpointer
+        send_renders:       feed each render back to the model (default). Pass
+                            False only to measure the agent without vision; a
+                            model that cannot accept images opts out anyway.
     """
-    freecad_tools = make_freecad_tools(config, memory_store=memory_store, skills_registry=skills_registry)
+    send_renders = send_renders and config.supports_vision
+    freecad_tools = make_freecad_tools(
+        config,
+        memory_store=memory_store,
+        skills_registry=skills_registry,
+        send_renders=send_renders,
+    )
     all_tools = freecad_tools + ([rag_tool] if rag_tool else [])
 
     llm = get_llm(config).bind_tools(all_tools)
@@ -276,7 +309,11 @@ def build_graph(
             skills_index = format_skills_index(skills_registry)
         except Exception:
             pass
-    static_prompt = "\n\n".join(part for part in (SYSTEM_PROMPT, skills_index) if part)
+    static_prompt = "\n\n".join(
+        part
+        for part in (SYSTEM_PROMPT, VISION_RULE if send_renders else "", skills_index)
+        if part
+    )
 
     # Tutorials and matched skills are keyed on the latest user message, which
     # stays the same for every reason step of a turn — compute once, not per step.
@@ -325,6 +362,13 @@ def build_graph(
 
         messages = [_system_message(static_prompt, dynamic_context, cache_static_prompt)]
         messages += trim_history(history)
+
+        # The render rides along with this one request and is never written back
+        # to state — agent/vision.py explains why that is load-bearing.
+        render = _render_awaiting_review(history) if send_renders else None
+        if render:
+            messages.append(render_review_message(render))
+
         response = llm.invoke(messages)
 
         # Auto-save a session summary when the agent produces a terminal answer
@@ -334,11 +378,14 @@ def build_graph(
             if not tool_calls and feature_tree and isinstance(response.content, str):
                 _maybe_save_session_summary(memory_store, state, response.content, thread_id)
 
-        return {
+        updates = {
             "messages": [response],
             "iteration": steps_since_last_human(history) + 1,
             "turn_index": state.get("turn_index", 0) + 1,
         }
+        if render:
+            updates["render_reviews"] = state.get("render_reviews", 0) + 1
+        return updates
 
     def run_tools(state: AgentState, config: RunnableConfig) -> dict:
         """Execute safe tool calls and capture screenshots into state."""

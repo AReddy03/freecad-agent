@@ -27,6 +27,15 @@ PROVIDER_MODELS: dict[str, list[str]] = {
     "ollama":    [],  # populated dynamically at runtime via ollama list
 }
 
+# Substrings that mark an Ollama model as multimodal. Renders are always fed
+# back to the model, so this is the one thing that can switch it off: the API
+# providers above are all vision-capable, but Ollama serves whatever the user
+# has pulled and offers no capability endpoint to ask — so match on the name,
+# and default to "no" rather than failing a turn halfway through a render.
+OLLAMA_VISION_HINTS: tuple[str, ...] = (
+    "llava", "vision", "-vl", "gemma3", "minicpm-v", "moondream", "bakllava",
+)
+
 
 class UserConfig(BaseModel):
     provider: str = "anthropic"
@@ -41,6 +50,25 @@ class UserConfig(BaseModel):
     @property
     def needs_api_key(self) -> bool:
         return self.provider != "ollama"
+
+    @property
+    def supports_vision(self) -> bool:
+        """
+        True when the selected model can accept image input.
+
+        Renders go to the model whenever this holds. When it does not, the agent
+        falls back to screenshots-for-the-user-only rather than erroring.
+
+        Deliberately permissive for the API providers: any model name they are
+        given counts, so a model newer than PROVIDER_MODELS still gets visual
+        verification. The cost is that a hand-edited config naming a legacy
+        text-only model (gpt-3.5-turbo, say) earns an API error instead of
+        silently losing the feature — the louder of the two failures.
+        """
+        if self.provider == "ollama":
+            model = self.model.lower()
+            return any(hint in model for hint in OLLAMA_VISION_HINTS)
+        return self.provider in PROVIDER_MODELS
 
     @property
     def is_ready(self) -> bool:

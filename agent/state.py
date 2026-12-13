@@ -79,6 +79,9 @@ class AgentState(TypedDict):
     iteration:       int         # LLM steps since the latest user message
     feature_tree:    Annotated[list[dict], merge_features]
     turn_index:      int
+    # Count of renders actually shown to the model this thread (vision flag on).
+    # Only a metric — nothing routes on it.
+    render_reviews:  int
     # Pre-formatted strings injected into the system prompt each turn.
     # Computed live in the reason node closure; not serialized as Python objects.
     memory_context:  str | None

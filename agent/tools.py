@@ -48,17 +48,38 @@ def _format_objects(objects: list[dict]) -> str:
     return f"{len(objects)} object(s):\n" + "\n".join(lines)
 
 
-def make_freecad_tools(config: UserConfig, memory_store=None, skills_registry=None) -> list:
+# The get_screenshot description the model normally sees. It drops back to the
+# docstring below only when the model cannot accept images. The description is
+# part of the schema the model reads, so the blind wording ("the image goes to
+# the UI, not to you") has to go whenever it is not true, or the model is told
+# to ignore what it is about to be shown.
+VISION_SCREENSHOT_DESCRIPTION = (
+    "Capture the current FreeCAD 3D view. The render is shown to the user and attached "
+    "to your next step as an image, so you can inspect your own work and correct it. "
+    "Returns a short confirmation, or an error message."
+)
+
+
+def make_freecad_tools(
+    config: UserConfig, memory_store=None, skills_registry=None, send_renders=None
+) -> list:
     """Return LangChain tools bound to the given FreeCAD connection config.
 
     Args:
         config:           user's LLM provider / model / API key / FreeCAD connection config
         memory_store:     optional MemoryStore — adds the memory_save tool when provided
         skills_registry:  optional SkillsRegistry — adds the skill_search tool when provided
+        send_renders:     whether renders reach the model; defaults to whatever
+                          the configured model can actually accept
     """
 
     def client() -> FreeCADClient:
         return get_client(config)
+
+    if send_renders is None:
+        send_renders = config.supports_vision
+    # Past tense stays true once the ephemeral image has aged out of context.
+    shown_to = "and attached for your review" if send_renders else "and shown to the user"
 
     @tool
     def execute_script(
@@ -78,13 +99,19 @@ def make_freecad_tools(config: UserConfig, memory_store=None, skills_registry=No
         """Capture the current FreeCAD 3D view and show it to the user.
         Returns a short confirmation (the image goes to the UI, not to you),
         or an error message."""
-        # The base64 PNG travels as the ToolMessage artifact: it reaches the UI
-        # via state["last_screenshot"] but is never sent back to the LLM.
+        # The base64 PNG travels as the ToolMessage artifact, which LangChain
+        # does not serialise to the provider: it reaches the UI via
+        # state["last_screenshot"]. The reason node additionally attaches it to
+        # the next request as an ephemeral image message (agent/vision.py) —
+        # the artifact itself still never becomes message content.
         try:
             image_b64 = client().get_screenshot_base64(direction)
         except (FreeCADConnectionError, RuntimeError) as e:
             return _error_text(e), None
-        return f"Screenshot captured ({direction} view) and shown to the user.", image_b64
+        return f"Screenshot captured ({direction} view) {shown_to}.", image_b64
+
+    if send_renders:
+        get_screenshot.description = VISION_SCREENSHOT_DESCRIPTION
 
     @tool
     def list_objects() -> str:

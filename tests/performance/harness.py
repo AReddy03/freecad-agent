@@ -32,13 +32,22 @@ class RunMetrics:
     interrupted: bool = False       # safety interrupt triggered
     error: str | None = None
     screenshot_b64: str | None = None
+    render_reviews: int = 0         # renders actually shown to the model (vision arm)
     verifications: dict = field(default_factory=dict)
     agent_scripts: list[str] = field(default_factory=list)   # code the agent ran
     tool_results: list[str] = field(default_factory=list)    # FreeCAD responses
 
 
-def run_test(case: TestCase, config: UserConfig | None = None) -> RunMetrics:
-    """Run one TestCase and return metrics."""
+def run_test(
+    case: TestCase, config: UserConfig | None = None, send_renders: bool = True
+) -> RunMetrics:
+    """
+    Run one TestCase and return metrics.
+
+    send_renders mirrors the product default (on). Pass False to measure the
+    agent with visual self-correction removed — the only way to put a number on
+    what vision feedback is worth.
+    """
     if config is None:
         config = load_config()
 
@@ -65,7 +74,7 @@ def run_test(case: TestCase, config: UserConfig | None = None) -> RunMetrics:
     # ------------------------------------------------------------------
     try:
         rag_tool = build_rag_tool()
-        graph = build_graph(config, rag_tool=rag_tool)
+        graph = build_graph(config, rag_tool=rag_tool, send_renders=send_renders)
     except Exception as e:
         metrics.error = f"Graph build failed: {e}"
         return metrics
@@ -112,6 +121,7 @@ def run_test(case: TestCase, config: UserConfig | None = None) -> RunMetrics:
         # pending task on the checkpointed state.
         interrupted = any(task.interrupts for task in state.tasks)
         messages = state.values.get("messages", [])
+        metrics.render_reviews = state.values.get("render_reviews", 0) or 0
         _analyse_messages(messages, metrics)
     except Exception:
         pass
@@ -191,6 +201,8 @@ def _analyse_messages(messages: list, metrics: RunMetrics) -> None:
             prev_had_error = "FREECAD ERROR" in content or "CONNECTION ERROR" in content
 
 
-def run_test_with_reliability(case: TestCase, config: UserConfig | None = None) -> list[RunMetrics]:
+def run_test_with_reliability(
+    case: TestCase, config: UserConfig | None = None, send_renders: bool = True
+) -> list[RunMetrics]:
     """Run the test case multiple times for reliability scoring."""
-    return [run_test(case, config) for _ in range(case.reliability_runs)]
+    return [run_test(case, config, send_renders) for _ in range(case.reliability_runs)]

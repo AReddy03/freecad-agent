@@ -182,6 +182,15 @@ with st.sidebar:
             "Tutorial corpus not indexed yet. Run:\n```\npython scripts/ingest_tutorials.py\n```"
         )
 
+    # Renders always go back to the model; the only question is whether the
+    # chosen model can accept them. Say so here rather than silently degrading.
+    if not UserConfig(provider=provider, model=str(model or "")).supports_vision:
+        st.warning(
+            f"`{model}` is not known to accept image input, so the agent cannot check "
+            "its own renders. Screenshots will still appear here. Pick a vision-capable "
+            "model for visual self-correction."
+        )
+
     st.divider()
     col1, col2 = st.columns(2)
     with col1:
